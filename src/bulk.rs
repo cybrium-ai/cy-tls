@@ -98,6 +98,7 @@ fn failed_report(target: String) -> ScanReport {
         http_redirect: Default::default(),
         grade: Default::default(),
         summary: Default::default(),
+        ssh: None,
     }
 }
 

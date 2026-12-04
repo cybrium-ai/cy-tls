@@ -33,14 +33,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use serde::Serialize;
+
 use crate::finding::{Finding, Severity};
 
 const SSH_MSG_KEXINIT: u8 = 20;
 const MAX_PACKET: usize = 64 * 1024;
 const CLIENT_BANNER: &str = "SSH-2.0-cy-tls_audit\r\n";
 
-/// Everything the server advertised, plus its banner.
-#[derive(Debug, Default, Clone)]
+/// Everything the server advertised, plus its banner. Serializes onto the
+/// `ScanReport.ssh` field so the platform's Quantum Readiness assessment reads
+/// the advertised `kex` / `host_keys` the same way it reads TLS key-exchange.
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct SshKexInit {
     pub banner: String,
     pub kex: Vec<String>,

@@ -137,6 +137,12 @@ pub struct ScanReport {
     /// Dashboards / alerting can read the banner straight from here
     /// without iterating findings.
     pub summary: summary::ScanSummary,
+    /// Sprint 150 follow-up — SSH transport crypto posture. Populated only
+    /// when the scanned port is SSH (22): the server's advertised algorithm
+    /// inventory (kex / host-key / cipher / MAC) feeds the platform's Quantum
+    /// Readiness assessment. Omitted entirely for TLS scans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<ssh_algos::SshKexInit>,
 }
 
 pub async fn run(args: ScanArgs) -> Result<()> {
@@ -174,6 +180,13 @@ async fn scan_one(
     skip_cipher_enum: bool,
     do_handshake_sim: bool,
 ) -> Result<ScanReport> {
+    // SSH ports get the transport-crypto audit instead of a TLS handshake — a
+    // TLS ClientHello to sshd just fails, so a `host:22` target would otherwise
+    // return a useless unreachable report. Sprint 150 follow-up.
+    if is_ssh_port(target) {
+        return scan_ssh(target, timeout).await;
+    }
+
     let start = std::time::Instant::now();
     let mut findings = Vec::new();
     let mut timings = timing::Timings::default();
@@ -1017,6 +1030,7 @@ async fn scan_one(
         http_redirect: http_redirect_result,
         grade: grade_report,
         summary: summary_block,
+        ssh: None,
     })
 }
 
@@ -1025,6 +1039,55 @@ fn parse_target(raw: &str) -> String {
         raw.to_string()
     } else {
         format!("{raw}:443")
+    }
+}
+
+/// SSH listens on 22 by default; a `host:22` target gets the SSH transport
+/// audit rather than a TLS handshake. Conservative on purpose — only the
+/// canonical port, matching what the platform scans for SSH posture.
+fn is_ssh_port(target: &str) -> bool {
+    target
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .map(|p| p == 22)
+        .unwrap_or(false)
+}
+
+/// Read an SSH endpoint's advertised algorithms, audit them, and carry the
+/// inventory on `ScanReport.ssh`. TLS fields stay at their defaults — this is
+/// not a TLS endpoint — and the audit findings ride through unchanged.
+async fn scan_ssh(target: &str, timeout: Duration) -> Result<ScanReport> {
+    let start = std::time::Instant::now();
+    match ssh_algos::probe(target, timeout).await {
+        Ok(kex) => {
+            let findings = ssh_algos::audit(target, &kex);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            Ok(ScanReport {
+                ssh: Some(kex),
+                ..stub_report(target.into(), None, elapsed_ms, findings)
+            })
+        }
+        Err(e) => {
+            // The SSH probe's own IDs live in ssh_algos (not the TLS catalog),
+            // so build the unreachable marker inline rather than via
+            // finding::make, which only knows catalog IDs.
+            let finding = Finding {
+                id: "SSH-UNREACHABLE",
+                host: target.into(),
+                severity: crate::finding::Severity::Info,
+                title: "SSH handshake failed",
+                evidence: e,
+                controls: Vec::new(),
+                remediation: "",
+                reference_url: "",
+            };
+            Ok(stub_report(
+                target.into(),
+                None,
+                start.elapsed().as_millis() as u64,
+                vec![finding],
+            ))
+        }
     }
 }
 
@@ -1080,6 +1143,7 @@ fn stub_report(
         http_redirect: http_redirect::HttpRedirect::default(),
         grade: grade::GradeReport::default(),
         summary: summary::ScanSummary::default(),
+        ssh: None,
     }
 }
 
@@ -1089,3 +1153,48 @@ fn failed_report(target: String, error: String) -> ScanReport {
 }
 
 pub mod ssh_algos;
+
+#[cfg(test)]
+mod ssh_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn detects_ssh_port() {
+        assert!(is_ssh_port("example.com:22"));
+        assert!(is_ssh_port("10.0.0.1:22"));
+        assert!(!is_ssh_port("example.com:443"));
+        assert!(!is_ssh_port("example.com:2222"));
+        // No explicit port is a TLS default (:443), never SSH.
+        assert!(!is_ssh_port("example.com"));
+    }
+
+    #[test]
+    fn ssh_inventory_serializes_onto_report() {
+        let kex = ssh_algos::SshKexInit {
+            banner: "SSH-2.0-OpenSSH_9.6".into(),
+            kex: vec!["curve25519-sha256".into()],
+            host_keys: vec!["ssh-ed25519".into()],
+            ciphers: vec!["chacha20-poly1305@openssh.com".into()],
+            macs: vec!["hmac-sha2-256-etm@openssh.com".into()],
+            compression: vec!["none".into()],
+        };
+        let report = ScanReport {
+            ssh: Some(kex),
+            ..stub_report("h:22".into(), None, 1, Vec::new())
+        };
+        let v = serde_json::to_value(&report).unwrap();
+        // The exact shape cytls_runner.py + apps.quantum.classify read.
+        assert_eq!(v["ssh"]["kex"][0], "curve25519-sha256");
+        assert_eq!(v["ssh"]["host_keys"][0], "ssh-ed25519");
+    }
+
+    #[test]
+    fn tls_report_omits_ssh_key() {
+        let report = stub_report("h:443".into(), None, 1, Vec::new());
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(
+            v.get("ssh").is_none(),
+            "TLS reports must omit ssh so existing consumers are unchanged"
+        );
+    }
+}
